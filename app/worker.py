@@ -3,8 +3,9 @@
 A drill request spawns exactly two OS processes (one per sample group).  Both
 stay alive for the whole request, so the optional retry round runs in the same
 two processes as the first round.  Each worker computes FP32 gradients with
-NumPy and performs the loss-scaled FP16 cast; overflow is decided from the
-resulting float16 values.
+NumPy (recovering intra-segment FP32 overflow in float64) and performs the
+loss-scaled FP16 cast; FP16 overflow is decided from the resulting float16
+values, while a gradient that does not fit FP32 is reported separately.
 """
 
 from __future__ import annotations
@@ -16,9 +17,9 @@ from typing import Any, Sequence
 import numpy as np
 
 from .mathcore import (
+    compute_segment_gradient,
     data_to_fp32_vector,
     has_overflow,
-    linear_mse_gradient,
     overflow_components,
     scale_to_fp16,
 )
@@ -27,36 +28,71 @@ START_METHOD = os.environ.get("CALIBRATION_MP_START", "spawn")
 ROUND_TIMEOUT_SECONDS = float(os.environ.get("CALIBRATION_ROUND_TIMEOUT", "30"))
 
 
-def compute_segment(
-    readings: np.ndarray,
-    calibrations: np.ndarray,
-    parameters: Sequence[float],
+def _segment_report(
+    gradient: np.ndarray | None,
+    *,
     scale: float,
+    recovered: bool = False,
+    fp32_overflow: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """FP32 gradient for one segment plus its scaled FP16 cast."""
-    gradient = linear_mse_gradient(
-        readings, calibrations, float(parameters[0]), float(parameters[1])
-    )
+    """Scale one segment gradient to FP16 and describe what happened."""
+    if gradient is None:
+        # The segment's true gradient is not representable in FP32; there is no
+        # meaningful FP16 copy.  The parent rolls the step back from
+        # ``fp32_overflow`` before looking at the FP16 overflow state.
+        return {
+            "gradient_fp32": None,
+            "scaled_fp16": None,
+            "overflow": False,
+            "overflow_components": [],
+            "recovered": False,
+            "fp32_overflow": list(fp32_overflow),
+        }
     scaled_fp16, _ = scale_to_fp16(gradient, scale)
     return {
         "gradient_fp32": [float(v) for v in gradient],
         "scaled_fp16": [float(v) for v in scaled_fp16],
         "overflow": has_overflow(scaled_fp16),
         "overflow_components": overflow_components(scaled_fp16),
+        "recovered": recovered,
+        "fp32_overflow": [],
     }
+
+
+def compute_segment(
+    readings: np.ndarray,
+    calibrations: np.ndarray,
+    parameters: Sequence[float],
+    scale: float,
+) -> dict[str, Any]:
+    """FP32 gradient for one segment plus its scaled FP16 cast.
+
+    If an intermediate product or partial sum overflows FP32 while the true
+    gradient fits, the gradient is recovered in float64 from the already
+    FP32-converted inputs and the scaling continues with that FP32 value.
+    """
+    computation = compute_segment_gradient(
+        readings, calibrations, float(parameters[0]), float(parameters[1])
+    )
+    return _segment_report(
+        computation.gradient_fp32,
+        scale=scale,
+        recovered=computation.recovered,
+        fp32_overflow=computation.fp32_overflow,
+    )
 
 
 def compute_round(payload: dict[str, Any]) -> dict[str, Any]:
     """Compute one process group's segments for one round.
 
     ``payload["reuse"]`` maps ``segment_index`` to a previously computed FP32
-    gradient; those segments skip the linear regression and only redo the loss
-    scaling and FP16 cast.
+    gradient (plus whether it was recovered); those segments skip the linear
+    regression and only redo the loss scaling and FP16 cast.
     """
     process_id = payload["process_id"]
     parameters = payload["parameters"]
     scale = float(payload["scale"])
-    reuse: dict[str, list[float]] = payload.get("reuse", {})
+    reuse: dict[str, dict[str, Any]] = payload.get("reuse", {})
 
     segments_out: list[dict[str, Any]] = []
     for segment in payload["segments"]:
@@ -66,14 +102,13 @@ def compute_round(payload: dict[str, Any]) -> dict[str, Any]:
             segment["calibrations"], field="calibrations"
         )
         if str(index) in reuse:
-            gradient = np.asarray(reuse[str(index)], dtype=np.float32)
-            scaled_fp16, _ = scale_to_fp16(gradient, scale)
-            result = {
-                "gradient_fp32": [float(v) for v in gradient],
-                "scaled_fp16": [float(v) for v in scaled_fp16],
-                "overflow": has_overflow(scaled_fp16),
-                "overflow_components": overflow_components(scaled_fp16),
-            }
+            previous = reuse[str(index)]
+            gradient = np.asarray(previous["gradient_fp32"], dtype=np.float32)
+            result = _segment_report(
+                gradient,
+                scale=scale,
+                recovered=bool(previous.get("recovered", False)),
+            )
             mode = "reused"
         else:
             result = compute_segment(readings, calibrations, parameters, scale)

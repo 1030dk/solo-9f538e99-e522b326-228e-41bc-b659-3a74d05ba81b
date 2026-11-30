@@ -13,6 +13,7 @@ RoundOutcome = Literal[
     "applied",
     "discarded_overflow",
     "rolled_back_overflow",
+    "rolled_back_fp32_overflow",
     "skipped_budget",
 ]
 Status = Literal[
@@ -20,6 +21,7 @@ Status = Literal[
     "updated_after_retry",
     "rolled_back_retry_budget",
     "rolled_back_overflow",
+    "rolled_back_fp32_overflow",
 ]
 SegmentMode = Literal["reused", "recomputed"]
 
@@ -193,6 +195,14 @@ class TrainingRequest(BaseModel):
         return self
 
 
+class Fp32OverflowItem(BaseModel):
+    """One segment component whose unscaled gradient does not fit float32."""
+
+    process_id: str
+    segment_index: int
+    components: list[str]
+
+
 class ProcessRoundReport(BaseModel):
     process_id: str
     worker_pid: int
@@ -202,6 +212,16 @@ class ProcessRoundReport(BaseModel):
     reused_segments: list[int]
     recomputed_segments: list[int]
     recomputed_points: int
+    fp32_overflow: list[Fp32OverflowItem] = Field(
+        default_factory=list,
+        description="Segments/components whose unscaled gradient does not fit "
+        "in float32; any entry rolls the step back.",
+    )
+    recovered_segments: list[int] = Field(
+        default_factory=list,
+        description="Segments whose FP32 intermediate overflow was recovered "
+        "in float64 and then used as a float32 gradient.",
+    )
 
 
 class RetainedSample(BaseModel):
@@ -237,6 +257,11 @@ class RoundReport(BaseModel):
     processes: list[ProcessRoundReport]
     retention: RetentionReport
     planned: RetryPlan | None = None
+    fp32_overflow: list[Fp32OverflowItem] = Field(
+        default_factory=list,
+        description="All (process, segment, component) triples whose unscaled "
+        "gradient does not fit float32 in this round.",
+    )
 
 
 class TrainingResult(BaseModel):
@@ -256,6 +281,12 @@ class TrainingResult(BaseModel):
     retry_limits: RetryLimits
     applied_round: int | None
     state_restored: bool
+    fp32_overflow: list[Fp32OverflowItem] = Field(
+        default_factory=list,
+        description="All (process, segment, component) triples whose unscaled "
+        "gradient does not fit float32. Non-empty only when the step rolled "
+        "back for that reason.",
+    )
 
 
 class HealthResponse(BaseModel):

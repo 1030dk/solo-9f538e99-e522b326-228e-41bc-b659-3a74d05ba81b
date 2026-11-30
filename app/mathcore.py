@@ -2,12 +2,16 @@
 
 These helpers carry no global state: the API process and the per-round worker
 processes import the same functions.  The FP32 gradient is computed with
-NumPy float32; the FP16 copy is produced by an explicit cast, which is where
-overflow is observed (``inf`` in float16).
+NumPy float32; when intermediate products or partial sums overflow between
+finite inputs, :func:`compute_segment_gradient` recovers the result in float64
+from the already FP32-converted inputs.  The FP16 copy is produced by an
+explicit cast, which is where loss-scale overflow is observed (``inf`` in
+float16).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
@@ -15,6 +19,28 @@ import numpy as np
 FP16_MAX = float(np.finfo(np.float16).max)
 FP32_MAX = float(np.finfo(np.float32).max)
 COMPONENT_NAMES = ("slope", "intercept")
+
+
+@dataclass(frozen=True)
+class GradientComputation:
+    """Outcome of one segment's FP32 MSE gradient computation.
+
+    ``gradient_fp32`` is the gradient to use for this round.  It is ``None``
+    only when the segment's true (unscaled) gradient is not representable in
+    float32, which is a terminal condition for the training step.  ``recovered``
+    marks values that had to be recomputed in float64 because the direct FP32
+    arithmetic overflowed between finite inputs; in that case they are rounded
+    back to float32 before use.
+    """
+
+    gradient_fp32: np.ndarray | None
+    compute_overflow: bool
+    recovered: bool
+    fp32_overflow: tuple[str, ...] = ()
+
+    @property
+    def has_fp32_overflow(self) -> bool:
+        return bool(self.fp32_overflow)
 
 
 def data_to_fp32_vector(values: Any, *, field: str) -> np.ndarray:
@@ -41,8 +67,20 @@ def linear_mse_gradient(
         d/dslope  = 2/N * sum(resid_i * x_i)      -> g[0]
         d/dbias   = 2/N * sum(resid_i)            -> g[1]
 
-    All arithmetic, including the reductions, is float32.
+    All arithmetic, including the reductions, is float32.  A segment whose
+    terms cancel may overflow an individual product or a partial sum even
+    though the final gradient is small; :func:`compute_segment_gradient`
+    handles that case by recovering the result in float64.
     """
+    return _raw_fp32_gradient(readings, calibrations, slope, intercept)
+
+
+def _raw_fp32_gradient(
+    readings: np.ndarray,
+    calibrations: np.ndarray,
+    slope: float,
+    intercept: float,
+) -> np.ndarray:
     if readings.shape != calibrations.shape:
         raise ValueError("readings and calibrations must have the same length")
     if readings.ndim != 1 or readings.size == 0:
@@ -59,6 +97,72 @@ def linear_mse_gradient(
         g_slope = np.float32(2.0 / n) * np.sum(residual * x, dtype=np.float32)
         g_bias = np.float32(2.0 / n) * np.sum(residual, dtype=np.float32)
     return np.array([g_slope, g_bias], dtype=np.float32)
+
+
+def compute_segment_gradient(
+    readings: np.ndarray,
+    calibrations: np.ndarray,
+    slope: float,
+    intercept: float,
+) -> GradientComputation:
+    """Compute one segment's MSE gradient, recovering FP32 intermediate overflow.
+
+    The direct float32 computation is kept whenever it is finite.  If any
+    component is non-finite, the segment is recomputed in float64 from the
+    **float32-converted** readings, calibrations, slope and intercept.  This
+    recovers the mathematically correct gradient of the FP32 inputs when only
+    intermediate products or partial sums overflowed (for example when large
+    positive and negative terms cancel and the true gradient is zero).
+
+    A recovered component that is still non-finite or outside the float32
+    range is not representable; the result then carries ``gradient_fp32=None``
+    and names the offending components, and the step must be rolled back.
+    """
+    if readings.shape != calibrations.shape:
+        raise ValueError("readings and calibrations must have the same length")
+    if readings.ndim != 1 or readings.size == 0:
+        raise ValueError("a segment must be a non-empty 1-D series")
+
+    direct = _raw_fp32_gradient(readings, calibrations, slope, intercept)
+    if bool(np.all(np.isfinite(direct))):
+        return GradientComputation(
+            gradient_fp32=direct, compute_overflow=False, recovered=False
+        )
+
+    # Intermediate overflow: redo the same arithmetic on the same FP32 inputs,
+    # but in float64 so products and reductions cannot overflow.
+    x = readings.astype(np.float32, copy=False).astype(np.float64)
+    y = calibrations.astype(np.float32, copy=False).astype(np.float64)
+    w = np.float64(np.float32(slope))
+    b = np.float64(np.float32(intercept))
+    n = x.size
+    with np.errstate(over="ignore", invalid="ignore"):
+        residual = (w * x + b) - y
+        recovered = np.array(
+            [
+                (2.0 / n) * np.sum(residual * x, dtype=np.float64),
+                (2.0 / n) * np.sum(residual, dtype=np.float64),
+            ],
+            dtype=np.float64,
+        )
+
+    out_of_range = tuple(
+        COMPONENT_NAMES[i] if i < len(COMPONENT_NAMES) else str(i)
+        for i, value in enumerate(recovered)
+        if not np.isfinite(value) or abs(float(value)) > FP32_MAX
+    )
+    if out_of_range:
+        return GradientComputation(
+            gradient_fp32=None,
+            compute_overflow=True,
+            recovered=False,
+            fp32_overflow=out_of_range,
+        )
+    return GradientComputation(
+        gradient_fp32=recovered.astype(np.float32),
+        compute_overflow=True,
+        recovered=True,
+    )
 
 
 def scale_to_fp16(

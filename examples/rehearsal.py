@@ -1,4 +1,5 @@
-"""Command-line rehearsal: clean step, single-side overflow + retry, budget stop.
+"""Command-line rehearsal: clean step, single-side overflow + retry, budget stop,
+intra-segment FP32 overflow recovery, and an unscaled gradient outside FP32.
 
 Usage:
     python examples/rehearsal.py --base-url http://127.0.0.1:8000
@@ -70,6 +71,49 @@ def budget_body() -> dict:
     return body
 
 
+def cancellation_body() -> dict:
+    """sensor-a's FP32 products overflow, but the residuals cancel to zero.
+
+    Without recovery this round would look like an FP16 overflow (``nan``) and
+    need a retry; with recovery the gradient is exactly zero and round 1
+    applies even under zero retry budget.
+    """
+    body = clean_body()
+    body["processes"] = [
+        {
+            "process_id": "sensor-a",
+            "segments": [{"readings": [1e20, 1e20], "calibrations": [0.0, 2e20]}],
+        },
+        {
+            "process_id": "sensor-b",
+            "segments": [{"readings": [1.0, 2.0], "calibrations": [1.0, 2.0]}],
+        },
+    ]
+    body["parameters"] = {"slope": 1.0, "intercept": 0.0}
+    body["momentum"] = {"slope": 0.0, "intercept": 0.0}
+    body["scale"] = 8.0
+    body["retry_limits"] = {"reuse_segment_limit": 0, "recompute_point_limit": 0}
+    return body
+
+
+def fp32_overflow_body() -> dict:
+    """A segment whose true unscaled slope gradient (~2e40) exceeds FP32."""
+    body = clean_body()
+    body["processes"] = [
+        {
+            "process_id": "sensor-a",
+            "segments": [{"readings": [1e20], "calibrations": [0.0]}],
+        },
+        {
+            "process_id": "sensor-b",
+            "segments": [{"readings": [1.0, 2.0], "calibrations": [1.0, 2.0]}],
+        },
+    ]
+    body["parameters"] = {"slope": 1.0, "intercept": 0.0}
+    body["scale"] = 8.0
+    return body
+
+
 def post(base_url: str | None, body: dict) -> dict:
     if base_url:
         import urllib.request
@@ -94,6 +138,8 @@ def post(base_url: str | None, body: dict) -> dict:
 def summarize(name: str, result: dict) -> None:
     print(f"\n=== {name} ===")
     print(f"status={result['status']} step={result['step']} restored={result['state_restored']}")
+    if result.get("fp32_overflow"):
+        print(f"  fp32_overflow={result['fp32_overflow']}")
     for round_report in result["rounds"]:
         print(
             f"  round {round_report['round']}: outcome={round_report['outcome']} "
@@ -103,6 +149,8 @@ def summarize(name: str, result: dict) -> None:
             print(
                 f"    {process['process_id']} pid={process['worker_pid']} "
                 f"overflow={process['overflowed']} components={process['overflow_components']} "
+                f"recovered={process['recovered_segments']} "
+                f"fp32_overflow={process['fp32_overflow']} "
                 f"reused={process['reused_segments']} recomputed={process['recomputed_segments']}"
             )
     retained = result["retention"]
@@ -128,6 +176,8 @@ def main() -> None:
         ("clean step", clean_body()),
         ("single-side overflow with retry", overflow_body()),
         ("retry budget exceeded", budget_body()),
+        ("intra-segment FP32 overflow recovered to zero", cancellation_body()),
+        ("unscaled gradient outside FP32", fp32_overflow_body()),
     ):
         result = post(args.base_url, body)
         summarize(name, result)
