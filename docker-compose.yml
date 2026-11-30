@@ -1,0 +1,27 @@
+services:
+  drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: calibration-drill:latest
+    ports:
+      - "8000:8000"
+    environment:
+      CALIBRATION_MP_START: spawn
+      CALIBRATION_REUSE_SEGMENT_LIMIT: "4"
+      CALIBRATION_RECOMPUTE_POINT_LIMIT: "64"
+      CALIBRATION_ROUND_TIMEOUT: "30"
+    # Spawned workers fork from the API process; give them shared memory for
+    # the NumPy payloads.
+    shm_size: "256m"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
